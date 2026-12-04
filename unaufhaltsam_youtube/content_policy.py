@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
+import os
+
 from .database import Database
 from .metadata import HUMAN_RECORD, WALL, result_hook
 from .models import BOT_HARD_CAP, RunResult
@@ -46,6 +48,10 @@ def decide_content(database: Database, run: RunResult) -> ContentDecision:
             (run.attempt_id,),
         ).fetchone()["average"]
     previous_best = int(previous["best"]) if previous["best"] is not None else -1
+    if os.getenv("UNAUFHALTSAM_CLOUD") == "1":
+        stored = os.getenv("UNAUFHALTSAM_PRIOR_BEST", "")
+        if stored.isdigit():
+            previous_best = max(previous_best, int(stored))
     new_best = run.reached_boxes > previous_best
     hook = result_hook(run.reached_boxes, run.completed, run.cap_reached)
     typed_hook = hook_type(run.reached_boxes, run.completed and not run.cap_reached)

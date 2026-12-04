@@ -33,6 +33,8 @@ class OAuthConfigurationTests(unittest.TestCase):
         scope_prefix = "https://www.googleapis.com/auth/"
         found: set[str] = set()
         for path in source_files:
+            if path.name == "cloud_youtube.py":
+                continue  # Isolated Actions credential, tested separately.
             text = path.read_text(encoding="utf-8")
             for token in text.replace('"', " ").replace("'", " ").split():
                 if token.startswith(scope_prefix):

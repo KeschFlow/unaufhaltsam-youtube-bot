@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from pathlib import Path
 import hashlib
+import os
+from datetime import UTC, datetime
 
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
 from .auth import authorize
+from .cloud_publication_state import CloudPublicationState
+from .cloud_youtube import assert_cloud_upload, verify_cloud_identity
 from .database import Database
 from .metadata import validate_metadata
 from .runtime import set_publish_mode
@@ -94,14 +98,37 @@ def publish(metadata: dict, mode: str, database: Database) -> dict:
     if mode != "public":
         raise PublishError("Unbekannter Publish-Modus")
     try:
+        is_cloud = os.getenv("UNAUFHALTSAM_CLOUD") == "1"
+        if os.getenv("GITHUB_ACTIONS") == "true" and not is_cloud:
+            raise PublishError("GitHub Actions cannot publish outside the guarded cloud lane")
+        state = None
+        if is_cloud:
+            credentials, expected = verify_cloud_identity()
+            state = CloudPublicationState.from_env()
+            if state.channel_id != expected:
+                raise PublishError("Cloud authorization and publication ledger refer to different channels")
+        else:
+            credentials = authorize()
         database.reserve_public_upload(attempt_id)
         upload_metadata = dict(metadata)
         upload_metadata["privacy_status"] = "public"
-        response = upload_video_with_credentials(upload_metadata, authorize())
+        if state is not None:
+            now = datetime.now(UTC)
+            if now.hour == 23:
+                raise PublishError("Cloud upload blocked near UTC midnight")
+            day = now.date().isoformat()
+            with video_path.open("rb") as media:
+                fingerprint = hashlib.file_digest(media, "sha256").hexdigest()
+            reservation = state.reserve(day, fingerprint)
+        response = upload_video_with_credentials(upload_metadata, credentials)
         video_id = response["id"]
+        if state is not None:
+            assert_cloud_upload(response, expected)
+            state.mark_published(day, fingerprint, video_id, reservation)
         database.finalize_public_upload(attempt_id, video_id, response)
     except Exception as exc:
-        message = f"YouTube API/OAuth fehlgeschlagen: {exc}"
+        message = (str(exc) if isinstance(exc, (PublishError, RuntimeError))
+                   else "YouTube API/OAuth fehlgeschlagen; Ausgang vor Wiederholung pruefen")
         database.fail_public_upload(attempt_id, message)
         database.event("CRITICAL", "public_upload_failure", message, attempt_id)
         set_publish_mode("dry_run")

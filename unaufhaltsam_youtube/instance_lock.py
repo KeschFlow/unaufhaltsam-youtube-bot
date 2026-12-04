@@ -1,9 +1,14 @@
-"""Windows process lock shared by scheduler, CLI, healthcheck, and live switch."""
+"""Nonblocking process lock shared by scheduler, CLI, healthcheck and live switch."""
 
 from __future__ import annotations
 
 import contextlib
-import msvcrt
+import os
+
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
 from pathlib import Path
 from typing import Iterator
 
@@ -24,7 +29,10 @@ def autopilot_lock(output_dir: Path) -> Iterator[None]:
             handle.flush()
         handle.seek(0)
         try:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            if os.name == 'nt':
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             locked = True
         except OSError as exc:
             raise AutopilotAlreadyRunning("Eine Autopilot-Instanz laeuft bereits") from exc
@@ -33,7 +41,10 @@ def autopilot_lock(output_dir: Path) -> Iterator[None]:
         if locked:
             handle.seek(0)
             try:
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                if os.name == 'nt':
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
             except OSError:
                 pass
         handle.close()

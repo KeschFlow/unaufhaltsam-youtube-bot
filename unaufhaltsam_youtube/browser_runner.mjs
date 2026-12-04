@@ -14,6 +14,8 @@ const args = Object.fromEntries(process.argv.slice(2).map((arg) => {
 }));
 const { attempt: attemptId, output: outputDir, url: gameUrl } = args;
 const timeoutSeconds = Number(args.timeout || 180);
+const requestedPollMs = Number(args["poll-ms"] || 80);
+const pollMs = [70, 80].includes(requestedPollMs) ? requestedPollMs : 80;
 const strategy = args.strategy || "visual_v1";
 if (!attemptId || !outputDir || !gameUrl || strategy !== "visual_v1") {
   throw new Error("FAIRNESS_FAIL: visual_v1 is the only permitted strategy");
@@ -30,6 +32,7 @@ const started = Date.now();
 let browser, context, page, video;
 let leaderboardWriteAttempted = false;
 let result;
+let roundsCompleted = 0;
 
 function sha(bytes) { return createHash("sha256").update(bytes).digest("hex"); }
 function event(type, details = {}) {
@@ -58,6 +61,7 @@ function sameCells(a, b) {
 
 async function playRound(round, deadline) {
   // The focus and all click targets are obtained from screenshots alone.
+  const roundStarted = performance.now();
   const initialFile = await screenshot(`round-${round}-focus`);
   const initial = vision(initialFile);
   if (!initial.focus || initial.cells.length !== round + 2) throw new Error("FAIRNESS_FAIL: focus or box grid not visible");
@@ -70,7 +74,8 @@ async function playRound(round, deadline) {
   let swaps = 0;
   let frameCount = 0;
   while (Date.now() < deadline) {
-    await page.waitForTimeout(80);
+    await page.waitForTimeout(pollMs);
+    const frameStarted = performance.now();
     const file = await screenshot(`round-${round}-track`);
     const observation = vision(file, cells);
     frameCount++;
@@ -99,7 +104,10 @@ async function playRound(round, deadline) {
       if (/PICK THE EDDIE BOX|PICK THE EDDIE|PICK.*FOCUS/.test(words)) {
         if (moving || !swaps || changed.length) throw new Error("FAIRNESS_FAIL: incomplete swap trace");
         const [x, y] = cells[target];
-        event("visual_choice", { round, x, y, swaps, screenshot_sha256: sha(fs.readFileSync(file)) });
+        const screenshot_sha256 = sha(fs.readFileSync(file));
+        event("visual_choice", { round, level: round + 2, x, y, swaps, screenshot_sha256,
+          poll_ms: pollMs, reaction_ms: Math.round(performance.now() - frameStarted),
+          round_elapsed_ms: Math.round(performance.now() - roundStarted) });
         await page.mouse.click(x, y);
         return;
       }
@@ -109,7 +117,8 @@ async function playRound(round, deadline) {
 }
 
 try {
-  browser = await chromium.launch({ headless: true });
+  const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined;
+  browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
   context = await browser.newContext({
     viewport: { width: 1080, height: 1920 },
     recordVideo: { dir: root, size: { width: 1080, height: 1920 } }, locale: "en-US",
@@ -125,13 +134,12 @@ try {
   video = page.video();
   page.on("dialog", dialog => dialog.dismiss());
   await page.goto(gameUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-  event("game_opened", { url: page.url(), strategy });
+  event("game_opened", { url: page.url(), strategy, poll_ms: pollMs });
   const deny = page.getByRole("button", { name: "NUR NOTWENDIGE" });
   if (await deny.isVisible()) await deny.click();
   await screenshot("before-start");
   await page.getByRole("button", { name: "START", exact: true }).click();
   await page.waitForTimeout(200);
-  let roundsCompleted = 0;
   let failed = false;
   let capReached = false;
   let wallReached = false;
@@ -144,7 +152,10 @@ try {
       await page.waitForTimeout(130);
       const file = await screenshot("result");
       const words = visibleText(file);
-      if (/RUN ENDED|RESULT.*BOXES/.test(words)) { failed = true; terminal = true; break; }
+      if (/RUN ENDED|RESULT.*BOXES/.test(words)) {
+        event("visible_miss", { level: roundsCompleted + 2, frame_sha256: sha(fs.readFileSync(file)) });
+        failed = true; terminal = true; break;
+      }
       if (/HIT.*CONTINUE/.test(words)) {
         roundsCompleted++;
         event("visible_hit", { roundsCompleted, frame_sha256: sha(fs.readFileSync(file)) });
@@ -178,6 +189,9 @@ try {
     runner_sha256: sha(fs.readFileSync(runnerPath)),
     vision_sha256: sha(fs.readFileSync(observer)),
   };
+} catch (error) {
+  event("run_error", { level: roundsCompleted + 2, poll_ms: pollMs, reason: String(error?.message ?? error).slice(0, 300) });
+  throw error;
 } finally {
   if (context) await context.close();
   const rawPath = video ? await video.path() : null;
