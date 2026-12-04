@@ -16,6 +16,9 @@ class ScreenVisionTrackingTests(unittest.TestCase):
             draw = ImageDraw.Draw(image)
             draw.rectangle((83, 383, 157, 457), fill="white")
             draw.rectangle((203, 383, 277, 457), fill="white")
+            # Visible dark logos occupy the center but leave the card rails intact.
+            draw.rectangle((94, 400, 146, 440), fill="black")
+            draw.rectangle((214, 400, 266, 440), fill="black")
             image.save(filename)
             static = observe(filename, centers, track_only=True)
             self.assertEqual(static, {"white_ratios": [1.0, 1.0]})

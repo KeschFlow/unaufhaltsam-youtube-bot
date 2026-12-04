@@ -89,13 +89,12 @@ async function playRound(round, deadline) {
     longestGap = Math.max(longestGap, frameStarted - previousCapture);
     previousCapture = frameStarted;
     const file = await screenshot(`round-${round}-track`);
-    // Read only center crops on tracking frames; full detection still verifies the grid at baseline.
-    const observation = vision(file, cells, true);
+    // Confirm the entire grid until the focus overlay is gone and the cards
+    // are visibly back in their original slots. Do not expect blank card faces.
+    const observation = vision(file, cells, Boolean(baseline));
     frameCount++;
     if (!baseline) {
-      if (observation.white_ratios.every(ratio => ratio >= 0.8)) {
-        const grid = vision(file, cells);
-        if (grid.focus || !sameCells(grid.cells, cells)) continue;
+      if (!observation.focus && sameCells(observation.cells, cells)) {
         baseline = observation.white_ratios;
         event("baseline_observed", { round, white_ratios: baseline });
       }

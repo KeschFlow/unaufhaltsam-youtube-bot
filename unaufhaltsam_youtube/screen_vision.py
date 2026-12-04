@@ -43,8 +43,12 @@ def _white_ratios(image, centers):
     width, height = image.size
     ratios = []
     for x, y in centers or []:
-        crop = image.crop((max(0, x - 22), max(0, y - 22), min(width, x + 22), min(height, y + 22)))
-        sample = list(crop.get_flattened_data())
+        # Sample the pale rails near the sides, not the logo inside each card.
+        # These coordinates are relative to the visually detected box center.
+        sample = []
+        for left, right in ((x - 34, x - 28), (x + 28, x + 34)):
+            crop = image.crop((max(0, left), max(0, y - 18), min(width, right), min(height, y + 18)))
+            sample.extend(crop.get_flattened_data())
         ratios.append(sum(min(rgb) > 205 and max(rgb) - min(rgb) < 35 for rgb in sample) / max(1, len(sample)))
     return ratios
 
