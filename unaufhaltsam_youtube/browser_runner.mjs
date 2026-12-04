@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { classifyFirebaseRequest } from "./firebase_guard.mjs";
 
 const args = Object.fromEntries(process.argv.slice(2).map((arg) => {
   const [key, ...value] = arg.replace(/^--/, "").split("=");
@@ -37,11 +38,6 @@ let roundsCompleted = 0;
 function sha(bytes) { return createHash("sha256").update(bytes).digest("hex"); }
 function event(type, details = {}) {
   events.push({ at: new Date().toISOString(), type, ...details });
-}
-function isLeaderboardWrite(request) {
-  if (["GET", "HEAD", "OPTIONS"].includes(request.method())) return false;
-  const url = request.url().toLowerCase();
-  return url.includes("firebaseio.com") || url.includes("firestore.googleapis.com") || url.includes("/documents:commit");
 }
 async function screenshot(label) {
   const file = path.join(evidenceDir, `${String(events.length).padStart(5, "0")}-${label}.png`);
@@ -120,15 +116,17 @@ try {
   const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined;
   browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
   context = await browser.newContext({
+    serviceWorkers: "block",
     viewport: { width: 1080, height: 1920 },
     recordVideo: { dir: root, size: { width: 1080, height: 1920 } }, locale: "en-US",
   });
   await context.route("**/*", async route => {
-    if (isLeaderboardWrite(route.request())) {
-      leaderboardWriteAttempted = true;
-      event("leaderboard_write_blocked", { method: route.request().method() });
-      await route.abort("blockedbyclient");
-    } else await route.continue();
+    const request = route.request();
+    const kind = classifyFirebaseRequest(request.method(), request.url());
+    if (!kind) return route.continue();
+    if (kind === "leaderboard_write_blocked") leaderboardWriteAttempted = true;
+    if (!events.some(item => item.type === kind)) event(kind, { method: request.method() });
+    await route.abort("blockedbyclient");
   });
   page = await context.newPage();
   video = page.video();

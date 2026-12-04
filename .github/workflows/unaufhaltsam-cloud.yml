@@ -65,6 +65,7 @@ jobs:
           sudo apt-get install -y tesseract-ocr
           npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
+      - run: node --test tests/test_firebase_guard.mjs
       - name: Run one verified dry-run attempt
         if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.live) }}
         shell: bash
