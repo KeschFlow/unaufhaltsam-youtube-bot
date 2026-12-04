@@ -60,9 +60,19 @@ function sameCells(a, b) {
 async function playRound(round, deadline) {
   // The focus and all click targets are obtained from screenshots alone.
   const roundStarted = performance.now();
-  const initialFile = await screenshot(`round-${round}-focus`);
-  const initial = vision(initialFile);
-  if (!initial.focus || initial.cells.length !== round + 2) throw new Error("FAIRNESS_FAIL: focus or box grid not visible");
+  // A fixed delay after clicking Start/after a hit is not proof the board is ready.
+  // Wait for a real screenshot showing both the marker and the expected visual grid.
+  let initial;
+  const focusDeadline = Math.min(deadline, Date.now() + 2500);
+  do {
+    const file = await screenshot(`round-${round}-focus`);
+    initial = vision(file);
+    if (initial.focus && initial.cells.length === round + 2) break;
+    await page.waitForTimeout(35);
+  } while (Date.now() < focusDeadline);
+  if (!initial.focus || initial.cells.length !== round + 2) {
+    throw new Error(`FAIRNESS_FAIL: focus or box grid not visible (round=${round}, visible_boxes=${initial.cells.length})`);
+  }
   const cells = initial.cells;
   let target = cells.findIndex(([x, y]) => Math.hypot(x - initial.focus[0], y - initial.focus[1]) < 20);
   if (target < 0) throw new Error("FAIRNESS_FAIL: marked box cannot be located visually");
@@ -162,7 +172,6 @@ try {
     }
     throw error;
   }
-  await page.waitForTimeout(200);
   let failed = false;
   let capReached = false;
   let wallReached = false;
@@ -187,8 +196,6 @@ try {
           wallReached = true;
           completed = true;
           event("wall_reached", { reachedBoxes: HARD_CAP });
-        } else {
-          await page.waitForTimeout(760);
         }
         terminal = true;
         break;
