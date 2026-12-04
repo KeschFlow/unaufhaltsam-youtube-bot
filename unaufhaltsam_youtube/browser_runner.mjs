@@ -45,8 +45,10 @@ async function screenshot(label) {
   event("frame", { label, sha256: sha(bytes), file: path.basename(file) });
   return file;
 }
-function vision(file, centers) {
-  return JSON.parse(execFileSync("python", [observer, file, JSON.stringify(centers || [])], { encoding: "utf8", timeout: 8000 }));
+function vision(file, centers, trackOnly = false) {
+  const visionArgs = [observer, file, JSON.stringify(centers || [])];
+  if (trackOnly) visionArgs.push("--track");
+  return JSON.parse(execFileSync("python", visionArgs, { encoding: "utf8", timeout: 8000 }));
 }
 function visibleText(file) {
   return execFileSync("tesseract", [file, "stdout"], { encoding: "utf8", timeout: 10000 }).toUpperCase();
@@ -69,14 +71,21 @@ async function playRound(round, deadline) {
   let moving = null;
   let swaps = 0;
   let frameCount = 0;
+  let previousCapture = performance.now();
+  let longestGap = 0;
   while (Date.now() < deadline) {
-    await page.waitForTimeout(pollMs);
+    await page.waitForTimeout(Math.max(0, pollMs - (performance.now() - previousCapture)));
     const frameStarted = performance.now();
+    longestGap = Math.max(longestGap, frameStarted - previousCapture);
+    previousCapture = frameStarted;
     const file = await screenshot(`round-${round}-track`);
-    const observation = vision(file, cells);
+    // Read only center crops on tracking frames; full detection still verifies the grid at baseline.
+    const observation = vision(file, cells, true);
     frameCount++;
     if (!baseline) {
-      if (!observation.focus && sameCells(observation.cells, cells)) {
+      if (observation.white_ratios.every(ratio => ratio >= 0.8)) {
+        const grid = vision(file, cells);
+        if (grid.focus || !sameCells(grid.cells, cells)) continue;
         baseline = observation.white_ratios;
         event("baseline_observed", { round, white_ratios: baseline });
       }
@@ -98,7 +107,9 @@ async function playRound(round, deadline) {
     if (frameCount % 5 === 0) {
       const words = visibleText(file);
       if (/PICK THE EDDIE BOX|PICK THE EDDIE|PICK.*FOCUS/.test(words)) {
-        if (moving || !swaps || changed.length) throw new Error("FAIRNESS_FAIL: incomplete swap trace");
+        if (moving || !swaps || changed.length) {
+          throw new Error(`FAIRNESS_FAIL: incomplete swap trace (round=${round}, frames=${frameCount}, swaps=${swaps}, max_gap_ms=${Math.round(longestGap)})`);
+        }
         const [x, y] = cells[target];
         const screenshot_sha256 = sha(fs.readFileSync(file));
         event("visual_choice", { round, level: round + 2, x, y, swaps, screenshot_sha256,
@@ -109,7 +120,7 @@ async function playRound(round, deadline) {
       }
     }
   }
-  throw new Error("FAIRNESS_FAIL: round timed out without a fully observed choice");
+  throw new Error(`FAIRNESS_FAIL: round timed out without a fully observed choice (round=${round}, frames=${frameCount}, baseline=${Boolean(baseline)}, swaps=${swaps}, active_motion=${Boolean(moving)}, max_gap_ms=${Math.round(longestGap)})`);
 }
 
 try {

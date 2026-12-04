@@ -39,9 +39,22 @@ def _components(mask, width, height):
     return result
 
 
-def observe(image_path: str, centers=None):
+def _white_ratios(image, centers):
+    width, height = image.size
+    ratios = []
+    for x, y in centers or []:
+        crop = image.crop((max(0, x - 22), max(0, y - 22), min(width, x + 22), min(height, y + 22)))
+        sample = list(crop.get_flattened_data())
+        ratios.append(sum(min(rgb) > 205 and max(rgb) - min(rgb) < 35 for rgb in sample) / max(1, len(sample)))
+    return ratios
+
+
+def observe(image_path: str, centers=None, *, track_only=False):
     image = Image.open(image_path).convert("RGB")
     width, height = image.size
+    ratios = _white_ratios(image, centers)
+    if track_only:
+        return {"white_ratios": ratios}
     scale = 3
     small = image.resize((width // scale, height // scale))
     sw, sh = small.size
@@ -62,15 +75,10 @@ def observe(image_path: str, centers=None):
         if 55 <= bw <= 120 and 55 <= bh <= 120 and area * scale * scale >= 1500 and t * scale > 300:
             focus = [round((l + r + 1) * scale / 2), round((t + b + 1) * scale / 2)]
     cells = sorted(boxes + ([focus] if focus else []), key=lambda xy: (round(xy[1] / 75), xy[0]))
-    ratios = []
-    for x, y in centers or []:
-        crop = image.crop((max(0, x - 22), max(0, y - 22), min(width, x + 22), min(height, y + 22)))
-        sample = list(crop.get_flattened_data())
-        ratios.append(sum(min(rgb) > 205 and max(rgb) - min(rgb) < 35 for rgb in sample) / max(1, len(sample)))
     return {"cells": cells, "focus": focus, "white_ratios": ratios, "image_size": [width, height]}
 
 
 if __name__ == "__main__":
     path = sys.argv[1]
     known = json.loads(sys.argv[2]) if len(sys.argv) > 2 else None
-    print(json.dumps(observe(path, known)))
+    print(json.dumps(observe(path, known, track_only="--track" in sys.argv[3:])))
