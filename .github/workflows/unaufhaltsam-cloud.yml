@@ -72,6 +72,7 @@ jobs:
           set -euo pipefail
           test "$PUBLISH_MODE" = dry_run
           test ! -e "$YOUTUBE_TOKEN_FILE"
+          export VISUAL_TIMING_LEARNING=1
           python autopilot.py --once | tee "$RUNNER_TEMP/unaufhaltsam-dry-result.json"
           python - <<'PY'
           import json, os
@@ -84,7 +85,21 @@ jobs:
               raise SystemExit("No fair visual attempt recorded")
           if record.get("published") is True:
               raise SystemExit("Unexpected publication in dry-run result")
+          state = json.loads((Path(os.environ["OUTPUT_DIR"]) / "learning" / "visual-timing-v1.json").read_text())
+          sample = state["history"][-1]
+          if sample["attempt"] != record["run"]["attempt_id"] or sample["level"] != record["run"]["reached_boxes"] or not sample["reaction_ms"]:
+              raise SystemExit("Visual learning did not store this attempt's level and reaction time")
+          print("DRY_RUN_OK: fair attempt recorded; visual learning sample saved; no upload")
           PY
+      - name: Keep public game entry screenshot on dry-run failure
+        if: ${{ failure() && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.live)) }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: unaufhaltsam-start-debug
+          path: ${{ runner.temp }}/unaufhaltsam-game/recordings/**/*-start-button-failure.png
+          retention-days: 1
+          if-no-files-found: ignore
       - name: Run authorized isolated game lane
         if: ${{ github.ref == 'refs/heads/main' && vars.UNAUFHALTSAM_CLOUD_LIVE == '1' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.live)) }}
         env:

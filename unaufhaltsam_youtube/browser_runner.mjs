@@ -135,10 +135,24 @@ try {
   page.on("dialog", dialog => dialog.dismiss());
   await page.goto(gameUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
   event("game_opened", { url: page.url(), strategy, poll_ms: pollMs });
-  const deny = page.getByRole("button", { name: "NUR NOTWENDIGE" });
+  const deny = page.getByRole("button", { name: /^(nur notwendige|necessary only|reject all)$/i });
+  try { await deny.waitFor({ state: "visible", timeout: 2500 }); } catch (error) {
+    if (error?.name !== "TimeoutError") throw error;
+  }
   if (await deny.isVisible()) await deny.click();
   await screenshot("before-start");
-  await page.getByRole("button", { name: "START", exact: true }).click();
+  // Only the visible entry control; game choices still use screenshot pixels.
+  const start = page.getByRole("button", { name: /^start$/i });
+  try {
+    await start.click({ timeout: 15000 });
+  } catch (error) {
+    const expected = new URL(gameUrl);
+    const actual = new URL(page.url());
+    if (actual.origin === expected.origin && actual.pathname === expected.pathname) {
+      await screenshot("start-button-failure");
+    }
+    throw error;
+  }
   await page.waitForTimeout(200);
   let failed = false;
   let capReached = false;
