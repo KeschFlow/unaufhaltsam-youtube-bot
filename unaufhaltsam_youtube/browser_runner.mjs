@@ -83,6 +83,7 @@ async function playRound(round, deadline) {
   let frameCount = 0;
   let previousCapture = performance.now();
   let longestGap = 0;
+  const motionTrace = [];
   while (Date.now() < deadline) {
     await page.waitForTimeout(Math.max(0, pollMs - (performance.now() - previousCapture)));
     const frameStarted = performance.now();
@@ -101,6 +102,11 @@ async function playRound(round, deadline) {
       continue;
     }
     const changed = observation.white_ratios.map((ratio, i) => baseline[i] - ratio > 0.20 ? i : -1).filter(i => i >= 0);
+    if (process.env.PUBLISH_MODE === "dry_run") {
+      motionTrace.push({ ms: Math.round(frameStarted - roundStarted), changed,
+        white: observation.white_ratios.map(ratio => Math.round(ratio * 100)) });
+      if (motionTrace.length > 12) motionTrace.shift();
+    }
     if (changed.length === 2 && !moving) {
       moving = changed;
       event("visual_motion", { round, endpoints: moving, frame_sha256: sha(fs.readFileSync(file)) });
@@ -111,7 +117,12 @@ async function playRound(round, deadline) {
       moving = null;
       baseline = observation.white_ratios;
     } else if (changed.length > 2) {
-      throw new Error("FAIRNESS_FAIL: ambiguous visual motion; abstaining");
+      if (process.env.PUBLISH_MODE === "dry_run") {
+        console.error("VISUAL_MOTION_DEBUG", JSON.stringify({ round, cells, target, moving, swaps,
+          max_gap_ms: Math.round(longestGap), baseline: baseline.map(ratio => Math.round(ratio * 100)),
+          recent: motionTrace }));
+      }
+      throw new Error(`FAIRNESS_FAIL: ambiguous visual motion; abstaining (round=${round}, swaps=${swaps})`);
     }
     if (frameCount % 5 === 0) {
       const words = visibleText(file);
