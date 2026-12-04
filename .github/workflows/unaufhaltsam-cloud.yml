@@ -39,10 +39,6 @@ jobs:
       MAX_UPLOADS_PER_DAY: '1'
       BROWSER_RETRIES: '0'
       RUN_TIMEOUT_SECONDS: '180'
-      OUTPUT_DIR: ${{ runner.temp }}/unaufhaltsam-game
-      AUTOPILOT_DB: ${{ runner.temp }}/unaufhaltsam-game/autopilot.sqlite3
-      YOUTUBE_CLIENT_SECRET_FILE: ${{ runner.temp }}/unaufhaltsam-no-local-client.json
-      YOUTUBE_TOKEN_FILE: ${{ runner.temp }}/unaufhaltsam-oauth.json
       GAME_URL: https://focus-system-unaufhaltsam.github.io/eddie/
       EDDIE_PROTECTED: 'TRUE'
     steps:
@@ -52,6 +48,15 @@ jobs:
       - uses: actions/setup-python@v7.0.0
         with:
           python-version: '3.13'
+      - name: Set runner-local paths
+        shell: bash
+        run: |
+          {
+            printf 'OUTPUT_DIR=%s/unaufhaltsam-game\n' "$RUNNER_TEMP"
+            printf 'AUTOPILOT_DB=%s/unaufhaltsam-game/autopilot.sqlite3\n' "$RUNNER_TEMP"
+            printf 'YOUTUBE_CLIENT_SECRET_FILE=%s/unaufhaltsam-no-local-client.json\n' "$RUNNER_TEMP"
+            printf 'YOUTUBE_TOKEN_FILE=%s/unaufhaltsam-oauth.json\n' "$RUNNER_TEMP"
+          } >> "$GITHUB_ENV"
       - run: python -m pip install -r requirements.txt
       - run: python -m unittest discover -s tests -q
       - name: Install Linux visual runner
