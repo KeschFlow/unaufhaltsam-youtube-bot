@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { classifyFirebaseRequest } from "./firebase_guard.mjs";
 
 const args = Object.fromEntries(process.argv.slice(2).map((arg) => {
   const [key, ...value] = arg.replace(/^--/, "").split("=");
@@ -14,6 +15,8 @@ const args = Object.fromEntries(process.argv.slice(2).map((arg) => {
 }));
 const { attempt: attemptId, output: outputDir, url: gameUrl } = args;
 const timeoutSeconds = Number(args.timeout || 180);
+const requestedPollMs = Number(args["poll-ms"] || 80);
+const pollMs = [70, 80].includes(requestedPollMs) ? requestedPollMs : 80;
 const strategy = args.strategy || "visual_v1";
 if (!attemptId || !outputDir || !gameUrl || strategy !== "visual_v1") {
   throw new Error("FAIRNESS_FAIL: visual_v1 is the only permitted strategy");
@@ -30,15 +33,11 @@ const started = Date.now();
 let browser, context, page, video;
 let leaderboardWriteAttempted = false;
 let result;
+let roundsCompleted = 0;
 
 function sha(bytes) { return createHash("sha256").update(bytes).digest("hex"); }
 function event(type, details = {}) {
   events.push({ at: new Date().toISOString(), type, ...details });
-}
-function isLeaderboardWrite(request) {
-  if (["GET", "HEAD", "OPTIONS"].includes(request.method())) return false;
-  const url = request.url().toLowerCase();
-  return url.includes("firebaseio.com") || url.includes("firestore.googleapis.com") || url.includes("/documents:commit");
 }
 async function screenshot(label) {
   const file = path.join(evidenceDir, `${String(events.length).padStart(5, "0")}-${label}.png`);
@@ -46,8 +45,10 @@ async function screenshot(label) {
   event("frame", { label, sha256: sha(bytes), file: path.basename(file) });
   return file;
 }
-function vision(file, centers) {
-  return JSON.parse(execFileSync("python", [observer, file, JSON.stringify(centers || [])], { encoding: "utf8", timeout: 8000 }));
+function vision(file, centers, trackOnly = false) {
+  const visionArgs = [observer, file, JSON.stringify(centers || [])];
+  if (trackOnly) visionArgs.push("--track");
+  return JSON.parse(execFileSync("python", visionArgs, { encoding: "utf8", timeout: 8000 }));
 }
 function visibleText(file) {
   return execFileSync("tesseract", [file, "stdout"], { encoding: "utf8", timeout: 10000 }).toUpperCase();
@@ -58,9 +59,20 @@ function sameCells(a, b) {
 
 async function playRound(round, deadline) {
   // The focus and all click targets are obtained from screenshots alone.
-  const initialFile = await screenshot(`round-${round}-focus`);
-  const initial = vision(initialFile);
-  if (!initial.focus || initial.cells.length !== round + 2) throw new Error("FAIRNESS_FAIL: focus or box grid not visible");
+  const roundStarted = performance.now();
+  // A fixed delay after clicking Start/after a hit is not proof the board is ready.
+  // Wait for a real screenshot showing both the marker and the expected visual grid.
+  let initial;
+  const focusDeadline = Math.min(deadline, Date.now() + 2500);
+  do {
+    const file = await screenshot(`round-${round}-focus`);
+    initial = vision(file);
+    if (initial.focus && initial.cells.length === round + 2) break;
+    await page.waitForTimeout(35);
+  } while (Date.now() < focusDeadline);
+  if (!initial.focus || initial.cells.length !== round + 2) {
+    throw new Error(`FAIRNESS_FAIL: focus or box grid not visible (round=${round}, visible_boxes=${initial.cells.length})`);
+  }
   const cells = initial.cells;
   let target = cells.findIndex(([x, y]) => Math.hypot(x - initial.focus[0], y - initial.focus[1]) < 20);
   if (target < 0) throw new Error("FAIRNESS_FAIL: marked box cannot be located visually");
@@ -69,10 +81,18 @@ async function playRound(round, deadline) {
   let moving = null;
   let swaps = 0;
   let frameCount = 0;
+  let previousCapture = performance.now();
+  let longestGap = 0;
+  const motionTrace = [];
   while (Date.now() < deadline) {
-    await page.waitForTimeout(80);
+    await page.waitForTimeout(Math.max(0, pollMs - (performance.now() - previousCapture)));
+    const frameStarted = performance.now();
+    longestGap = Math.max(longestGap, frameStarted - previousCapture);
+    previousCapture = frameStarted;
     const file = await screenshot(`round-${round}-track`);
-    const observation = vision(file, cells);
+    // Confirm the entire grid until the focus overlay is gone and the cards
+    // are visibly back in their original slots. Do not expect blank card faces.
+    const observation = vision(file, cells, Boolean(baseline));
     frameCount++;
     if (!baseline) {
       if (!observation.focus && sameCells(observation.cells, cells)) {
@@ -82,6 +102,11 @@ async function playRound(round, deadline) {
       continue;
     }
     const changed = observation.white_ratios.map((ratio, i) => baseline[i] - ratio > 0.20 ? i : -1).filter(i => i >= 0);
+    if (process.env.PUBLISH_MODE === "dry_run") {
+      motionTrace.push({ ms: Math.round(frameStarted - roundStarted), changed,
+        white: observation.white_ratios.map(ratio => Math.round(ratio * 100)) });
+      if (motionTrace.length > 12) motionTrace.shift();
+    }
     if (changed.length === 2 && !moving) {
       moving = changed;
       event("visual_motion", { round, endpoints: moving, frame_sha256: sha(fs.readFileSync(file)) });
@@ -92,46 +117,71 @@ async function playRound(round, deadline) {
       moving = null;
       baseline = observation.white_ratios;
     } else if (changed.length > 2) {
-      throw new Error("FAIRNESS_FAIL: ambiguous visual motion; abstaining");
+      if (process.env.PUBLISH_MODE === "dry_run") {
+        console.error("VISUAL_MOTION_DEBUG", JSON.stringify({ round, cells, target, moving, swaps,
+          max_gap_ms: Math.round(longestGap), baseline: baseline.map(ratio => Math.round(ratio * 100)),
+          recent: motionTrace }));
+      }
+      throw new Error(`FAIRNESS_FAIL: ambiguous visual motion; abstaining (round=${round}, swaps=${swaps})`);
     }
     if (frameCount % 5 === 0) {
       const words = visibleText(file);
       if (/PICK THE EDDIE BOX|PICK THE EDDIE|PICK.*FOCUS/.test(words)) {
-        if (moving || !swaps || changed.length) throw new Error("FAIRNESS_FAIL: incomplete swap trace");
+        if (moving || !swaps || changed.length) {
+          throw new Error(`FAIRNESS_FAIL: incomplete swap trace (round=${round}, frames=${frameCount}, swaps=${swaps}, max_gap_ms=${Math.round(longestGap)})`);
+        }
         const [x, y] = cells[target];
-        event("visual_choice", { round, x, y, swaps, screenshot_sha256: sha(fs.readFileSync(file)) });
+        const screenshot_sha256 = sha(fs.readFileSync(file));
+        event("visual_choice", { round, level: round + 2, x, y, swaps, screenshot_sha256,
+          poll_ms: pollMs, reaction_ms: Math.round(performance.now() - frameStarted),
+          round_elapsed_ms: Math.round(performance.now() - roundStarted) });
         await page.mouse.click(x, y);
         return;
       }
     }
   }
-  throw new Error("FAIRNESS_FAIL: round timed out without a fully observed choice");
+  throw new Error(`FAIRNESS_FAIL: round timed out without a fully observed choice (round=${round}, frames=${frameCount}, baseline=${Boolean(baseline)}, swaps=${swaps}, active_motion=${Boolean(moving)}, max_gap_ms=${Math.round(longestGap)})`);
 }
 
 try {
-  browser = await chromium.launch({ headless: true });
+  const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined;
+  browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
   context = await browser.newContext({
+    serviceWorkers: "block",
     viewport: { width: 1080, height: 1920 },
     recordVideo: { dir: root, size: { width: 1080, height: 1920 } }, locale: "en-US",
   });
   await context.route("**/*", async route => {
-    if (isLeaderboardWrite(route.request())) {
-      leaderboardWriteAttempted = true;
-      event("leaderboard_write_blocked", { method: route.request().method() });
-      await route.abort("blockedbyclient");
-    } else await route.continue();
+    const request = route.request();
+    const kind = classifyFirebaseRequest(request.method(), request.url());
+    if (!kind) return route.continue();
+    if (kind === "leaderboard_write_blocked") leaderboardWriteAttempted = true;
+    if (!events.some(item => item.type === kind)) event(kind, { method: request.method() });
+    await route.abort("blockedbyclient");
   });
   page = await context.newPage();
   video = page.video();
   page.on("dialog", dialog => dialog.dismiss());
   await page.goto(gameUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-  event("game_opened", { url: page.url(), strategy });
-  const deny = page.getByRole("button", { name: "NUR NOTWENDIGE" });
+  event("game_opened", { url: page.url(), strategy, poll_ms: pollMs });
+  const deny = page.getByRole("button", { name: /^(nur notwendige|necessary only|reject all)$/i });
+  try { await deny.waitFor({ state: "visible", timeout: 2500 }); } catch (error) {
+    if (error?.name !== "TimeoutError") throw error;
+  }
   if (await deny.isVisible()) await deny.click();
   await screenshot("before-start");
-  await page.getByRole("button", { name: "START", exact: true }).click();
-  await page.waitForTimeout(200);
-  let roundsCompleted = 0;
+  // Only the visible entry control; game choices still use screenshot pixels.
+  const start = page.getByRole("button", { name: /^start$/i });
+  try {
+    await start.click({ timeout: 15000 });
+  } catch (error) {
+    const expected = new URL(gameUrl);
+    const actual = new URL(page.url());
+    if (actual.origin === expected.origin && actual.pathname === expected.pathname) {
+      await screenshot("start-button-failure");
+    }
+    throw error;
+  }
   let failed = false;
   let capReached = false;
   let wallReached = false;
@@ -144,7 +194,10 @@ try {
       await page.waitForTimeout(130);
       const file = await screenshot("result");
       const words = visibleText(file);
-      if (/RUN ENDED|RESULT.*BOXES/.test(words)) { failed = true; terminal = true; break; }
+      if (/RUN ENDED|RESULT.*BOXES/.test(words)) {
+        event("visible_miss", { level: roundsCompleted + 2, frame_sha256: sha(fs.readFileSync(file)) });
+        failed = true; terminal = true; break;
+      }
       if (/HIT.*CONTINUE/.test(words)) {
         roundsCompleted++;
         event("visible_hit", { roundsCompleted, frame_sha256: sha(fs.readFileSync(file)) });
@@ -153,8 +206,6 @@ try {
           wallReached = true;
           completed = true;
           event("wall_reached", { reachedBoxes: HARD_CAP });
-        } else {
-          await page.waitForTimeout(760);
         }
         terminal = true;
         break;
@@ -178,6 +229,9 @@ try {
     runner_sha256: sha(fs.readFileSync(runnerPath)),
     vision_sha256: sha(fs.readFileSync(observer)),
   };
+} catch (error) {
+  event("run_error", { level: roundsCompleted + 2, poll_ms: pollMs, reason: String(error?.message ?? error).slice(0, 300) });
+  throw error;
 } finally {
   if (context) await context.close();
   const rawPath = video ? await video.path() : null;
