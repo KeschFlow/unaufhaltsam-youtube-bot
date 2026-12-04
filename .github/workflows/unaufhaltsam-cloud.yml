@@ -66,8 +66,15 @@ jobs:
           npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
       - run: node --test tests/test_firebase_guard.mjs
+      - name: Check visual repeatability without publisher
+        if: ${{ github.event_name == 'pull_request' }}
+        timeout-minutes: 9
+        env:
+          VISUAL_TIMING_LEARNING: '1'
+          RUN_TIMEOUT_SECONDS: '45'
+        run: python -m unaufhaltsam_youtube.cloud_visual_qa
       - name: Run one verified dry-run attempt
-        if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.live) }}
+        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.live }}
         shell: bash
         run: |
           set -euo pipefail
